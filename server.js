@@ -25,6 +25,8 @@ app.use('/api', require('./Router/Promocode.router'));
 app.use('/api/send-wholesale-enquiry', require('./Router/sendWholesaleEnquiry'));
 app.use('/api', require('./Router/SalesAnalysis.router'));
 app.use('/api/reviews', require('./Router/Review.router'));
+app.use('/api/offers', require('./Router/Offer.router'));
+app.use('/api/notifications', require('./Router/Notification.router'));
 
 app.use((err, req, res, next) => {
   console.error('🔥 Error:', err.stack || err);
@@ -45,7 +47,11 @@ app.use((err, req, res, next) => {
   });
 });
 
+app.get('/api/health', (req, res) => {
+  res.status(200).json({ ok: true, service: 'mnc-backend' });
+});
+
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
 });

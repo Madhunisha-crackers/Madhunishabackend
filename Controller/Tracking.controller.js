@@ -1,6 +1,7 @@
 const { Pool } = require('pg');
 const axios = require('axios');
 const fs = require('fs');
+const notificationService = require('../Services/Notification.service');
 
 const pool = new Pool({
   user: process.env.PGUSER,
@@ -206,6 +207,7 @@ exports.updateBookingStatus = async (req, res) => {
     await pool.query('COMMIT');
 
     await sendStatusUpdate(result.rows[0].mobile_number, status, transportData);
+    await notificationService.notifyCustomerTrackingUpdate(result.rows[0], status, transportData);
 
     res.status(200).json({ message: 'Status updated successfully', data: result.rows[0] });
   } catch (err) {
@@ -356,6 +358,7 @@ exports.updateFilterBookingStatus = async (req, res) => {
 
     await pool.query('COMMIT');
     await sendStatusUpdate(result.rows[0].mobile_number, status, transportData);
+    await notificationService.notifyCustomerTrackingUpdate(result.rows[0], status, transportData);
 
     res.status(200).json({ message: 'Status updated successfully', data: result.rows[0] });
   } catch (err) {

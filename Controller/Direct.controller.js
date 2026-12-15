@@ -3,6 +3,7 @@ const path = require('path');
 const { Pool } = require('pg');
 const PDFDocument = require('pdfkit');
 const XLSX = require('xlsx');
+const notificationService = require('../Services/Notification.service');
 
 const pool = new Pool({
   user: process.env.PGUSER,
@@ -572,28 +573,27 @@ exports.getAproductsByType = async (req, res) => {
       "guns_and_caps", "sparklers", "premium_sparklers", "gift_boxes", "kids_special"
     ];
 
-    // Check all physical tables in public schema
+    // Check only physical tables in public schema that actually represent product tables
     let tableNamesInDb = new Set();
     try {
       const tablesResult = await pool.query(`
-        SELECT table_name FROM information_schema.tables 
-        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+        SELECT DISTINCT c1.table_name
+        FROM information_schema.columns c1
+        INNER JOIN information_schema.columns c2
+          ON c1.table_schema = c2.table_schema AND c1.table_name = c2.table_name
+        WHERE c1.table_schema = 'public'
+          AND c1.column_name = 'serial_number'
+          AND c2.column_name = 'productname'
       `);
       tableNamesInDb = new Set(tablesResult.rows.map(r => r.table_name.toLowerCase()));
     } catch (e) {
-      console.warn('Could not query information_schema.tables:', e.message);
+      console.warn('Could not query information_schema.columns:', e.message);
     }
-
-    // Combine all potential types/tables
-    const nonProductTables = new Set([
-      'products', 'customers', 'quotations', 'bookings', 'promocodes',
-      'reviews', 'locations', 'banners', 'tracking', 'districts'
-    ]);
 
     const allTypes = [...new Set([
       ...defaultTypes,
       ...dbTypes,
-      ...Array.from(tableNamesInDb).filter(t => !nonProductTables.has(t) && !t.startsWith('districts_'))
+      ...Array.from(tableNamesInDb)
     ])];
 
     let allProducts = [];
@@ -1190,6 +1190,22 @@ exports.createBooking = async (req, res) => {
       await client.query('COMMIT');
 
       console.log(`Booking created: ${result.rows[0].order_id}`);
+
+      // Trigger mobile + in-app notifications for customer confirmation & new admin booking
+      notificationService.notifyCustomerBookingConfirmed({
+        order_id: result.rows[0].order_id,
+        customer_name: customerDetails.customer_name,
+        mobile_number: customerDetails.mobile_number,
+        total: parsedTotal,
+      });
+      notificationService.notifyAdminsNewBooking({
+        order_id: result.rows[0].order_id,
+        customer_name: customerDetails.customer_name,
+        mobile_number: customerDetails.mobile_number,
+        total: parsedTotal,
+        district: customerDetails.district,
+        state: customerDetails.state,
+      });
 
       res.status(200).json({
         message: 'Booking created successfully',
