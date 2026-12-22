@@ -1,5 +1,6 @@
 // Updated Directcust.controller.js
 const { Pool } = require('pg');
+const XLSX = require('xlsx');
 require('dotenv').config();
 
 const pool = new Pool({
@@ -270,5 +271,43 @@ exports.getCustomers = async (req, res) => {
   } catch (error) {
     console.error('Error fetching customers:', error.stack);
     res.status(500).json({ error: 'Internal server error', details: error.message });
+  }
+};
+
+exports.exportCustomersExcel = async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT c.id, c.customer_name, c.customer_type, c.mobile_number, c.email,
+              c.district, c.state, c.address, a.customer_name AS agent_name
+       FROM public.customers c
+       LEFT JOIN public.customers a ON c.agent_id::bigint = a.id
+       ORDER BY c.id DESC`
+    );
+
+    const rows = result.rows.map((c, idx) => ({
+      'Sl. No': idx + 1,
+      Name: c.customer_name || '',
+      Type: c.customer_type || '',
+      'Agent Name': c.agent_name || '',
+      'Mobile Number': c.mobile_number || '',
+      Email: c.email || '',
+      District: c.district || '',
+      State: c.state || '',
+      Address: c.address || '',
+    }));
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet(rows.length ? rows : [{ Message: 'No customers found' }]),
+      'Customers'
+    );
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="Customers_Data.xlsx"');
+    res.send(buf);
+  } catch (error) {
+    console.error('Error exporting customers excel:', error.stack);
+    res.status(500).json({ error: 'Failed to export customers data' });
   }
 };

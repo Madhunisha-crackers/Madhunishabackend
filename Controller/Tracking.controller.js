@@ -1,6 +1,7 @@
 const { Pool } = require('pg');
 const axios = require('axios');
 const fs = require('fs');
+const XLSX = require('xlsx');
 const notificationService = require('../Services/Notification.service');
 
 const pool = new Pool({
@@ -395,6 +396,12 @@ exports.deleteBooking = async (req, res) => {
       [order_id]
     );
 
+    // Delete any notifications tied to this deleted order_id
+    await client.query(
+      "DELETE FROM public.notifications WHERE data->>'order_id' = $1",
+      [order_id]
+    );
+
     // Delete associated quotation if it exists
     if (quotation_id) {
       const quotationCheck = await client.query(
@@ -442,6 +449,68 @@ exports.deleteBooking = async (req, res) => {
     res.status(500).json({ message: 'Failed to delete booking', error: err.message, order_id: req.params.order_id });
   } finally {
     if (client) client.release();
+  }
+};
+
+exports.exportReportExcel = async (req, res) => {
+  try {
+    const allowedStatuses = ['paid', 'packed', 'dispatched', 'delivered'];
+    const result = await pool.query(
+      `SELECT b.id, b.order_id, b.customer_name, b.district, b.state, b.status, b.address,
+              b.created_at, b.mobile_number, b.payment_method, b.transaction_id, b.amount_paid,
+              b.total, b.net_rate, b.you_save, b.promo_discount,
+              t.transport_name, t.lr_number, t.transport_contact
+       FROM public.bookings b
+       LEFT JOIN transport_details t ON b.order_id = t.order_id
+       WHERE LOWER(b.status) = ANY($1)
+       ORDER BY b.created_at DESC`,
+      [allowedStatuses]
+    );
+
+    const grouped = result.rows.reduce((acc, b) => {
+      const st = (b.status || 'Unknown').toLowerCase();
+      if (!acc[st]) acc[st] = [];
+      acc[st].push(b);
+      return acc;
+    }, {});
+
+    const wb = XLSX.utils.book_new();
+    const sheetKeys = Object.keys(grouped);
+    if (sheetKeys.length === 0) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([{ Message: 'No bookings found' }]), 'Report');
+    } else {
+      sheetKeys.forEach((st) => {
+        const rows = grouped[st].map((b, i) => ({
+          'Sl. No': i + 1,
+          'Order ID': b.order_id || '',
+          'Customer Name': b.customer_name || '',
+          'Mobile Number': b.mobile_number || '',
+          District: b.district || '',
+          State: b.state || '',
+          Status: b.status || '',
+          Date: b.created_at ? new Date(b.created_at).toLocaleDateString('en-GB') : '',
+          Address: b.address || '',
+          'Net Rate': b.net_rate || 0,
+          'You Save': b.you_save || 0,
+          'Total Amount': b.total ? Number(b.total).toFixed(2) : '0.00',
+          'Payment Method': b.payment_method || '',
+          'Amount Paid': b.amount_paid || '',
+          'Transaction ID': b.transaction_id || '',
+          'Transport Name': b.transport_name || '',
+          'LR Number': b.lr_number || '',
+        }));
+        const safeSheet = st.replace(/[*?:/\\[\]]/g, '_').substring(0, 31) || 'Report';
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), safeSheet);
+      });
+    }
+
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="Bookings_Report_By_Status.xlsx"');
+    res.send(buf);
+  } catch (err) {
+    console.error('Error exporting report excel:', err);
+    res.status(500).json({ message: 'Failed to export report', error: err.message });
   }
 };
 

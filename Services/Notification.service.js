@@ -362,10 +362,15 @@ exports.getCustomerNotifications = async (mobileNumber) => {
 
 exports.getAdminNotifications = async ({ unreadOnly = false } = {}) => {
   await tablesReady;
-  const where = unreadOnly ? `target_role = 'admin' AND is_read = false` : `target_role = 'admin'`;
+  const existsFilter = `(data->>'order_id' IS NULL OR EXISTS (SELECT 1 FROM public.bookings b WHERE b.order_id = data->>'order_id'))`;
+  const where = unreadOnly
+    ? `target_role = 'admin' AND is_read = false AND ${existsFilter}`
+    : `target_role = 'admin' AND ${existsFilter}`;
   const [listRes, countRes] = await Promise.all([
     pool.query(`SELECT * FROM public.notifications WHERE ${where} ORDER BY created_at DESC LIMIT 100`),
-    pool.query(`SELECT COUNT(*)::int AS unread_count FROM public.notifications WHERE target_role = 'admin' AND is_read = false`),
+    pool.query(
+      `SELECT COUNT(*)::int AS unread_count FROM public.notifications WHERE target_role = 'admin' AND is_read = false AND ${existsFilter}`
+    ),
   ]);
   return {
     notifications: listRes.rows,

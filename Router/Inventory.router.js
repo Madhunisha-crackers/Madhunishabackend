@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { addProduct, getProducts, addProductType, getProductTypes, updateProduct, deleteProduct, toggleProductStatus, toggleFastRunning, deleteProductType, toggleFreeGift, getFreeProducts, updateProductImages, migrateCloudinaryImages } = require('../Controller/Inventory.controller');
+const { addProduct, getProducts, addProductType, getProductTypes, updateProduct, deleteProduct, toggleProductStatus, toggleFastRunning, deleteProductType, toggleFreeGift, getFreeProducts, updateProductImages, migrateCloudinaryImages, exportImagesZip } = require('../Controller/Inventory.controller');
 const multer = require('multer');
 const { storage } = require('../Config/cloudinary');
 
@@ -12,6 +12,7 @@ const upload = multer({
 router.post('/products', upload.array('images'), addProduct);
 router.get('/products', getProducts);
 router.get('/products/free', getFreeProducts);
+router.get('/products/export-images-zip', exportImagesZip);
 router.post('/product-types', addProductType);
 router.get('/product-types', getProductTypes);
 router.delete('/product-types/:productType', deleteProductType);

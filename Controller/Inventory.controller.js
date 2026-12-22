@@ -1,6 +1,7 @@
 require('dotenv').config();
 const { Pool } = require("pg");
 const cloudinary = require("cloudinary").v2;
+const axios = require("axios");
 
 // Configure Cloudinary
 cloudinary.config({
@@ -715,4 +716,150 @@ exports.migrateCloudinaryImages = async (req, res) => {
     client.release();
   }
 };
-
+
+// Lightweight CRC32 + ZIP builder (no external zip package required)
+const crc32Table = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+const crc32 = (buf) => {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = crc32Table[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+};
+
+const buildZipBuffer = (entries) => {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const crc = crc32(data);
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(data.length, 18);
+    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    localParts.push(localHeader, nameBuf, data);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(data.length, 20);
+    centralHeader.writeUInt32LE(data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+    centralParts.push(centralHeader, nameBuf);
+
+    offset += localHeader.length + nameBuf.length + data.length;
+  }
+
+  const centralDirSize = centralParts.reduce((s, b) => s + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDirSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+};
+
+exports.exportImagesZip = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const filterType = req.query.product_type && req.query.product_type !== 'all' ? req.query.product_type : null;
+    const productTypes = filterType ? [filterType] : [...new Set(await getCachedProductTypes())];
+    const filesToDownload = [];
+
+    for (const pt of productTypes) {
+      const tableName = pt.toLowerCase().replace(/\s+/g, '_');
+      try {
+        const result = await client.query(`SELECT serial_number, productname, image FROM public.${tableName}`);
+        for (const row of result.rows) {
+          if (!row.image) continue;
+          let urls = [];
+          try {
+            urls = typeof row.image === 'string' ? JSON.parse(row.image) : row.image;
+            if (!Array.isArray(urls)) urls = [row.image];
+          } catch {
+            if (typeof row.image === 'string' && row.image.startsWith('http')) urls = [row.image];
+          }
+          urls
+            .filter((u) => typeof u === 'string' && u.startsWith('http') && !u.includes('/video/'))
+            .forEach((url, idx) => {
+              const extMatch = url.match(/\.(jpg|jpeg|png|webp|gif)(\?|$)/i);
+              const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
+              const safeSerial = String(row.serial_number || 'item').replace(/[^a-zA-Z0-9_-]/g, '_');
+              const safeType = String(pt).replace(/[^a-zA-Z0-9_-]/g, '_');
+              const suffix = urls.length > 1 ? `_${idx + 1}` : '';
+              filesToDownload.push({
+                name: `Product_Images/${safeType}/${safeSerial}${suffix}.${ext}`,
+                url,
+              });
+            });
+        }
+      } catch (e) {
+        console.warn(`Skipping ${tableName} during ZIP export:`, e.message);
+      }
+    }
+
+    if (filesToDownload.length === 0) {
+      return res.status(404).json({ message: 'No product images found to download.' });
+    }
+
+    const entries = [];
+    const batchSize = 8;
+    for (let i = 0; i < filesToDownload.length; i += batchSize) {
+      const batch = filesToDownload.slice(i, i + batchSize);
+      const downloaded = await Promise.allSettled(
+        batch.map(async (item) => {
+          const resp = await axios.get(item.url, { responseType: 'arraybuffer', timeout: 15000 });
+          return { name: item.name, data: Buffer.from(resp.data) };
+        })
+      );
+      downloaded.forEach((r) => {
+        if (r.status === 'fulfilled') entries.push(r.value);
+      });
+    }
+
+    const zipBuf = buildZipBuffer(entries);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="Product_Images.zip"');
+    res.send(zipBuf);
+  } catch (err) {
+    console.error('ZIP export error:', err);
+    res.status(500).json({ message: 'Failed to export images ZIP', error: err.message });
+  } finally {
+    client.release();
+  }
+};
+
