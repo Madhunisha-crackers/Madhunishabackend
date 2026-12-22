@@ -92,6 +92,7 @@ const sendExpoPushMessages = async (tokens, { title, body, data = {}, channelId 
     body,
     data,
     priority: 'high',
+    ttl: 86400,
     channelId,
   }));
 
@@ -109,7 +110,13 @@ const sendExpoPushMessages = async (tokens, { title, body, data = {}, channelId 
         timeout: 10000,
       });
       const tickets = response.data?.data || [];
-      sentCount += tickets.filter((t) => t.status === 'ok').length;
+      tickets.forEach((t, idx) => {
+        if (t.status === 'ok') {
+          sentCount++;
+        } else if (t.details?.error === 'DeviceNotRegistered' && chunk[idx]?.to) {
+          pool.query('DELETE FROM public.push_tokens WHERE token = $1', [chunk[idx].to]).catch(() => {});
+        }
+      });
     } catch (err) {
       console.error('Expo push send error:', err.response?.data || err.message);
     }
